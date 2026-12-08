@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/ItsJennyFiggy/release-workflows/compare/v1.0.0...v1.1.0) (2026-12-08)
+
+
+### Features
+
+* **cloudflare:** add reusable Cloudflare Workers deploy workflow and action [PLAT-126] ([#31](https://github.com/ItsJennyFiggy/release-workflows/issues/31)) ([0bfc250](https://github.com/ItsJennyFiggy/release-workflows/commit/0bfc2509fb0fd713eead9839e94a9e500f8fd727))
+
 ## 1.0.0 (2026-06-09)
 
 
