@@ -7,9 +7,9 @@ export default defineConfig({
       provider: 'v8',
       reporter: ['text', 'lcov'],
       include: ['src/**'],
-      // index.ts is a thin process-bootstrap wrapper around run(); excluded so
-      // the 85% gate focuses on src/main.ts business logic.
-      exclude: ['src/index.ts'],
+      // index.ts files are thin process-bootstrap wrappers around run(); excluded
+      // so the 85% gate focuses on business logic.
+      exclude: ['src/index.ts', 'src/cloudflare/index.ts'],
       thresholds: { statements: 85, branches: 85, functions: 85, lines: 85 },
     },
   },

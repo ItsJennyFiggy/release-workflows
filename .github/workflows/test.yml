@@ -23,7 +23,7 @@ jobs:
 
       # 2. Set up Node.js environment
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version-file: '.node-version'
           cache: 'npm'
@@ -52,10 +52,10 @@ jobs:
       - name: Build Bundle
         run: npm run build
 
-      # 6.5. Verify committed bundle matches source code
+      # 6.5. Verify committed bundles match source code
       - name: Verify Bundle Up-To-Date
         run: |
-          git diff --exit-code dist/index.js
+          git diff --exit-code dist/index.js actions/cloudflare-deploy/dist/index.js
 
       # NOTE: No live "uses: ./" integration test here. This action mutates git
       # tag refs (moves a floating major tag), so invoking it on every PR would

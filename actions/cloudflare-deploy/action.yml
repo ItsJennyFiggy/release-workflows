@@ -1,0 +1,58 @@
+name: 'Cloudflare Worker Deploy'
+description: >
+  Fail-closed Cloudflare Worker release engine (P3 mirror contract + acorn AST
+  import-free check, P4 canonical snapshot, P5 Wrangler 4 versions view
+  verification, and versioned upload/promote/deploy).
+author: 'ItsJennyFiggy'
+inputs:
+  mode:
+    description: 'Execution mode: guard, deploy, upload, or promote'
+    required: false
+    default: 'deploy'
+  environment:
+    description: 'Target deployment environment: preview or production'
+    required: true
+  app_slug:
+    description: 'Platform application slug (e.g. nfc)'
+    required: true
+  app_class:
+    description: 'Platform app class: worker_backend or static_site'
+    required: true
+  config_path:
+    description: 'Path to wrangler.json relative to working_directory'
+    required: false
+    default: 'wrangler.json'
+  tags_namespace_id:
+    description: '32-hex TAGS KV namespace ID (required for worker_backend release modes)'
+    required: false
+    default: ''
+  secrets_json:
+    description: 'Optional JSON object mapping Worker secret names to secret values'
+    required: false
+    default: ''
+  version_id:
+    description: 'Existing 36-char Worker Version UUID (required for promote mode)'
+    required: false
+    default: ''
+  version_tag:
+    description: 'Optional tag passed to wrangler versions upload'
+    required: false
+    default: ''
+  version_message:
+    description: 'Optional descriptive message passed to wrangler versions upload/deploy'
+    required: false
+    default: ''
+  working_directory:
+    description: 'Repository working directory containing wrangler.json and worker.mjs'
+    required: false
+    default: '.'
+outputs:
+  version_id:
+    description: 'Uploaded or promoted Cloudflare Worker Version UUID'
+  preview_url:
+    description: 'Version preview URL reported by wrangler versions upload, if any'
+  report_path:
+    description: 'Path to the redacted release report JSON artifact'
+runs:
+  using: 'node24'
+  main: 'dist/index.js'
