@@ -1,0 +1,263 @@
+name: Reusable Cloudflare Worker Deploy
+
+on:
+  workflow_call:
+    inputs:
+      app_slug:
+        description: 'Platform application slug (e.g. nfc)'
+        type: string
+        required: true
+      app_class:
+        description: 'Platform app class (worker_backend or static_site)'
+        type: string
+        required: true
+      environment:
+        description: 'Target environment (preview or production)'
+        type: string
+        required: true
+      mode:
+        description: 'Deploy engine mode: guard, deploy, upload, or promote'
+        type: string
+        required: false
+        default: 'deploy'
+      version_id:
+        description: 'Existing Worker Version UUID (used with mode: promote)'
+        type: string
+        required: false
+        default: ''
+      config_path:
+        description: 'Path to wrangler.json relative to working_directory'
+        type: string
+        required: false
+        default: 'wrangler.json'
+      ssm_secrets:
+        description: 'Optional JSON map of Worker secret names to SSM leaf or absolute paths'
+        type: string
+        required: false
+        default: ''
+      build_command:
+        description: 'Optional build command executed in working_directory after npm ci'
+        type: string
+        required: false
+        default: ''
+      aws_region:
+        description: 'AWS region for OIDC / SSM parameter resolution'
+        type: string
+        required: false
+        default: 'us-west-2'
+      working_directory:
+        description: 'Repository working directory containing package-lock.json and wrangler.json'
+        type: string
+        required: false
+        default: '.'
+    outputs:
+      version_id:
+        description: 'Uploaded or promoted Cloudflare Worker Version UUID'
+        value: ${{ jobs.deploy.outputs.version_id }}
+      preview_url:
+        description: 'Version preview URL reported by wrangler versions upload, if any'
+        value: ${{ jobs.deploy.outputs.preview_url }}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cloudflare-deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Cloudflare Deploy (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    outputs:
+      version_id: ${{ steps.cloudflare-deploy.outputs.version_id }}
+      preview_url: ${{ steps.cloudflare-deploy.outputs.preview_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve Node.js version
+        id: node-cfg
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        run: |
+          if [ -f "${WORKING_DIRECTORY}/.node-version" ]; then
+            node_version=$(tr -d '[:space:]' < "${WORKING_DIRECTORY}/.node-version")
+          elif [ -f ".node-version" ]; then
+            node_version=$(tr -d '[:space:]' < ".node-version")
+          else
+            node_version="24"
+          fi
+          echo "node_version=${node_version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.node-cfg.outputs.node_version }}
+          cache: 'npm'
+          cache-dependency-path: '${{ inputs.working_directory }}/package-lock.json'
+
+      - name: Install dependencies and run optional build
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          BUILD_COMMAND: ${{ inputs.build_command }}
+        run: |
+          cd "$WORKING_DIRECTORY"
+          npm ci
+          if [ -n "$BUILD_COMMAND" ]; then
+            sh -c "$BUILD_COMMAND"
+          fi
+
+      - name: Configure AWS credentials
+        if: inputs.mode != 'guard'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Read and mask SSM handles
+        id: ssm
+        if: inputs.mode != 'guard'
+        env:
+          APP_SLUG: ${{ inputs.app_slug }}
+          APP_CLASS: ${{ inputs.app_class }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          SSM_SECRETS: ${{ inputs.ssm_secrets }}
+        run: |
+          node <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { randomUUID } = require('node:crypto');
+          const { appendFileSync } = require('node:fs');
+
+          const appSlug = (process.env.APP_SLUG || '').trim();
+          const appClass = (process.env.APP_CLASS || '').trim();
+          const environment = (process.env.ENVIRONMENT || '').trim();
+          const ssmSecretsRaw = (process.env.SSM_SECRETS || '').trim();
+
+          if (!/^[a-z0-9][a-z0-9-]*$/.test(appSlug)) {
+            throw new Error(`Invalid app_slug: ${appSlug}`);
+          }
+          if (appClass !== 'worker_backend' && appClass !== 'static_site') {
+            throw new Error(`Invalid app_class: ${appClass}`);
+          }
+          if (environment !== 'preview' && environment !== 'production') {
+            throw new Error(`Invalid environment: ${environment}`);
+          }
+
+          function maskAll(raw, trimmed) {
+            for (const candidate of [raw, trimmed]) {
+              if (candidate) {
+                process.stdout.write(`::add-mask::${candidate}\n`);
+                for (const line of candidate.split(/\r?\n/)) {
+                  if (line) {
+                    process.stdout.write(`::add-mask::${line}\n`);
+                  }
+                }
+              }
+            }
+          }
+
+          function readSsm(paramPath) {
+            const raw = execFileSync(
+              'aws',
+              [
+                'ssm',
+                'get-parameter',
+                '--name',
+                paramPath,
+                '--with-decryption',
+                '--query',
+                'Parameter.Value',
+                '--output',
+                'text',
+              ],
+              { encoding: 'utf8' },
+            );
+            const trimmed = raw.replace(/[\r\n]+$/, '');
+            maskAll(raw, trimmed);
+            if (!trimmed) {
+              throw new Error(`SSM parameter ${paramPath} returned an empty value`);
+            }
+            return trimmed;
+          }
+
+          function writeMultiline(filePath, key, value) {
+            const delimiter = `EOF_${randomUUID().replace(/-/g, '')}`;
+            appendFileSync(filePath, `${key}<<${delimiter}\n${value}\n${delimiter}\n`, 'utf8');
+          }
+
+          const githubOutput = process.env.GITHUB_OUTPUT;
+          if (!githubOutput) {
+            throw new Error('GITHUB_OUTPUT must be defined');
+          }
+
+          const accountId = readSsm('/itsjennyfiggy/shared/cloudflare_account_id');
+          const apiToken = readSsm(`/itsjennyfiggy/apps/${appSlug}/cloudflare_deploy_token`);
+          writeMultiline(githubOutput, 'account_id', accountId);
+          writeMultiline(githubOutput, 'api_token', apiToken);
+
+          if (appClass === 'worker_backend') {
+            const tagsId = readSsm(
+              `/itsjennyfiggy/apps/${appSlug}/${environment}/tags_kv_namespace_id`,
+            );
+            if (!/^[0-9a-f]{32}$/.test(tagsId)) {
+              throw new Error('tags_kv_namespace_id must be a 32-character lowercase hex string');
+            }
+            writeMultiline(githubOutput, 'tags_namespace_id', tagsId);
+          } else {
+            writeMultiline(githubOutput, 'tags_namespace_id', '');
+          }
+
+          if (ssmSecretsRaw.length > 0) {
+            const mapping = JSON.parse(ssmSecretsRaw);
+            if (typeof mapping !== 'object' || mapping === null || Array.isArray(mapping)) {
+              throw new Error('ssm_secrets must be a JSON object mapping secret names to SSM paths');
+            }
+            const resolvedSecrets = {};
+            for (const [secretName, targetPath] of Object.entries(mapping)) {
+              if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+                throw new Error(`ssm_secrets["${secretName}"] must be a non-empty string`);
+              }
+              const trimmedTarget = targetPath.trim();
+              const ssmPath = trimmedTarget.startsWith('/')
+                ? trimmedTarget
+                : `/itsjennyfiggy/apps/${appSlug}/${environment}/${trimmedTarget}`;
+              resolvedSecrets[secretName] = readSsm(ssmPath);
+            }
+            const serializedSecrets = JSON.stringify(resolvedSecrets);
+            process.stdout.write(`::add-mask::${serializedSecrets}\n`);
+            writeMultiline(githubOutput, 'secrets_json', serializedSecrets);
+          } else {
+            writeMultiline(githubOutput, 'secrets_json', '');
+          }
+          NODE
+
+      - name: Run Cloudflare deploy engine
+        id: cloudflare-deploy
+        uses: ItsJennyFiggy/release-workflows/actions/cloudflare-deploy@v1
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ steps.ssm.outputs.account_id }}
+          CLOUDFLARE_API_TOKEN: ${{ steps.ssm.outputs.api_token }}
+        with:
+          mode: ${{ inputs.mode }}
+          environment: ${{ inputs.environment }}
+          app_slug: ${{ inputs.app_slug }}
+          app_class: ${{ inputs.app_class }}
+          config_path: ${{ inputs.config_path }}
+          tags_namespace_id: ${{ steps.ssm.outputs.tags_namespace_id }}
+          secrets_json: ${{ steps.ssm.outputs.secrets_json }}
+          version_id: ${{ inputs.version_id }}
+          working_directory: ${{ inputs.working_directory }}
+
+      - name: Upload redacted release reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cloudflare-release-reports-${{ inputs.environment }}
+          path: |
+            ${{ inputs.working_directory }}/build/releases/*/report-*.json
+            ${{ inputs.working_directory }}/build/releases/*/deploy-*.json
+          if-no-files-found: ignore
+          retention-days: 30
